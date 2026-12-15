@@ -6,7 +6,9 @@
  * Auto-detects mode based on available resources.
  */
 
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
@@ -489,17 +491,111 @@ interface ManagedSession {
 
 // ── Managed Server ──────────────────────────────────────────────────────
 
+function sanitizePathSegment(value: string): string {
+  const cleaned = value
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || "default";
+}
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) return false;
+  return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+}
+
+/**
+ * Compute a stable fingerprint of the resolved provider configuration so
+ * managed server reuse is strictly bound to the active credentials and data home.
+ */
+export function computeEnvFingerprint(env: Record<string, string>): string {
+  const relevantEntries = Object.entries(env)
+    .filter(
+      ([k]) =>
+        k === "XDG_DATA_HOME" ||
+        k.endsWith("_API_KEY") ||
+        k.startsWith("OPENCODE_"),
+    )
+    .sort(([a], [b]) => a.localeCompare(b));
+  return createHash("sha256")
+    .update(JSON.stringify(relevantEntries))
+    .digest("hex");
+}
+
+function tryBindLoopbackPort(port: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    const srv = createServer();
+    srv.unref();
+    srv.once("error", () => {
+      resolve(null);
+    });
+    srv.listen(port, "127.0.0.1", () => {
+      const addr = srv.address();
+      const boundPort = addr && typeof addr === "object" ? addr.port : null;
+      srv.close(() => resolve(boundPort));
+    });
+  });
+}
+
+async function allocateAvailablePort(preferredPort?: number): Promise<number> {
+  if (preferredPort !== undefined) {
+    const preferred = await tryBindLoopbackPort(preferredPort);
+    if (preferred !== null) return preferred;
+  }
+  const ephemeral = await tryBindLoopbackPort(0);
+  if (ephemeral !== null) return ephemeral;
+  throw new Error(
+    "Failed to allocate an available localhost port for OpenCode server",
+  );
+}
+
+export interface OpenCodeServerManagerOptions {
+  spawnFn?: typeof Bun.spawn;
+  healthCheckFn?: (baseUrl: string) => Promise<boolean>;
+  allocatePortFn?: (preferredPort?: number) => Promise<number>;
+  sleepFn?: (ms: number) => Promise<void>;
+  maxHealthAttempts?: number;
+}
+
 /**
  * Owns a single long-lived `opencode serve` process. OpenCode is a server-first
  * harness: its HTTP API returns clean, structured assistant messages, whereas
  * a one-shot `opencode run` against a pipe intermittently drops its answer. We
- * therefore route every request through a managed server (an explicit
- * OPENCODE_URL operator override still wins).
+ * therefore route every request through a managed server bound to the current
+ * agent's resolved provider configuration (an explicit OPENCODE_URL operator
+ * override still wins).
  */
-class OpenCodeServerManager {
+export class OpenCodeServerManager {
   private proc: ReturnType<typeof Bun.spawn> | null = null;
   private baseUrl: string | null = null;
+  private runningEnvFingerprint: string | null = null;
   private starting: Promise<string> | null = null;
+  private startingFingerprint: string | null = null;
+  private shutdownGeneration = 0;
+  private readonly spawnFn: typeof Bun.spawn;
+  private readonly healthCheckFn: (baseUrl: string) => Promise<boolean>;
+  private readonly allocatePortFn: (preferredPort?: number) => Promise<number>;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly maxHealthAttempts: number;
+
+  constructor(options: OpenCodeServerManagerOptions = {}) {
+    this.spawnFn = options.spawnFn ?? Bun.spawn.bind(Bun);
+    this.healthCheckFn =
+      options.healthCheckFn ?? ((url) => this.defaultHealthy(url));
+    this.allocatePortFn = options.allocatePortFn ?? allocateAvailablePort;
+    this.sleepFn = options.sleepFn ?? ((ms) => Bun.sleep(ms));
+    this.maxHealthAttempts = options.maxHealthAttempts ?? 60;
+  }
+
+  private async stopManagedProcessAndWait(): Promise<void> {
+    const oldProc = this.proc;
+    this.shutdown();
+    if (oldProc && oldProc.exitCode === null && "exited" in oldProc) {
+      await Promise.race([
+        Promise.resolve(oldProc.exited).catch(() => {}),
+        this.sleepFn(2000),
+      ]);
+    }
+  }
 
   async ensure(
     resolveEnv: () => Promise<Record<string, string>>,
@@ -507,17 +603,60 @@ class OpenCodeServerManager {
   ): Promise<string> {
     const external = process.env["OPENCODE_URL"]?.trim();
     if (external) return external;
-    if (this.baseUrl && this.proc && this.proc.exitCode === null) {
-      return this.baseUrl;
+
+    const generation = this.shutdownGeneration;
+
+    // Resolve provider configuration BEFORE deciding whether to reuse or spawn
+    // a server so a second agent process never sends requests to another
+    // instance's server before checking its own credentials and data home.
+    const env = await resolveEnv();
+    if (this.shutdownGeneration !== generation) {
+      throw new Error("OpenCode server manager was shut down");
     }
-    if (this.starting) return this.starting;
-    this.starting = this.start(resolveEnv, log).finally(() => {
-      this.starting = null;
-    });
+    const envFingerprint = computeEnvFingerprint(env);
+
+    if (this.baseUrl && this.proc && this.proc.exitCode === null) {
+      if (this.runningEnvFingerprint === envFingerprint) {
+        return this.baseUrl;
+      }
+      log(
+        "info",
+        "OpenCode provider configuration changed; restarting managed server",
+      );
+      await this.stopManagedProcessAndWait();
+    }
+
+    if (this.starting) {
+      if (this.startingFingerprint === envFingerprint) {
+        return this.starting;
+      }
+      await this.starting.catch(() => {});
+      if (this.shutdownGeneration !== generation) {
+        throw new Error("OpenCode server manager was shut down");
+      }
+      if (
+        this.baseUrl &&
+        this.proc &&
+        this.proc.exitCode === null &&
+        this.runningEnvFingerprint === envFingerprint
+      ) {
+        return this.baseUrl;
+      }
+      await this.stopManagedProcessAndWait();
+    }
+
+    const startGen = this.shutdownGeneration;
+    this.startingFingerprint = envFingerprint;
+    this.starting = this.start(env, envFingerprint, startGen, log).finally(
+      () => {
+        this.starting = null;
+        this.startingFingerprint = null;
+      },
+    );
     return this.starting;
   }
 
-  private async healthy(baseUrl: string): Promise<boolean> {
+  private async defaultHealthy(baseUrl: string): Promise<boolean> {
     try {
       const res = await fetch(`${baseUrl}/api/health`, {
         signal: AbortSignal.timeout(2000),
@@ -529,36 +668,97 @@ class OpenCodeServerManager {
   }
 
   private async start(
-    resolveEnv: () => Promise<Record<string, string>>,
+    env: Record<string, string>,
+    envFingerprint: string,
+    generation: number,
     log: (level: "info" | "error" | "debug", msg: string) => void,
   ): Promise<string> {
-    const port = Number(process.env["OPENCODE_PORT"]) || DEFAULT_PORT;
-    const baseUrl = `http://localhost:${port}`;
-    if (await this.healthy(baseUrl)) {
-      this.baseUrl = baseUrl;
-      return baseUrl;
+    const explicitPortRaw = process.env["OPENCODE_PORT"]?.trim();
+    const allowShared = isTruthyEnv(
+      process.env["OPENCODE_ALLOW_SHARED_SERVER"],
+    );
+    let port: number;
+
+    if (explicitPortRaw) {
+      const parsedPort = Number(explicitPortRaw);
+      if (
+        !Number.isInteger(parsedPort) ||
+        parsedPort < 1 ||
+        parsedPort > 65535
+      ) {
+        throw new Error(`Invalid OPENCODE_PORT value: ${explicitPortRaw}`);
+      }
+      port = parsedPort;
+      const candidateUrl = `http://localhost:${port}`;
+      if (await this.healthCheckFn(candidateUrl)) {
+        if (this.shutdownGeneration !== generation) {
+          throw new Error("OpenCode server manager was shut down");
+        }
+        if (allowShared) {
+          log(
+            "info",
+            `Reusing shared OpenCode server at ${candidateUrl} (OPENCODE_ALLOW_SHARED_SERVER=true)`,
+          );
+          this.baseUrl = candidateUrl;
+          this.runningEnvFingerprint = envFingerprint;
+          return candidateUrl;
+        }
+        throw new Error(
+          `Port ${port} already has an OpenCode server running. Refusing to reuse an unverified server for this agent instance; set OPENCODE_URL or OPENCODE_ALLOW_SHARED_SERVER=true to share explicitly, or unset OPENCODE_PORT for isolated port allocation.`,
+        );
+      }
+    } else {
+      // Allocate an isolated free port (trying DEFAULT_PORT only when unused,
+      // otherwise picking a free ephemeral localhost port) so concurrent agent
+      // instances never collide or silently reuse another instance's server.
+      port = await this.allocatePortFn(DEFAULT_PORT);
     }
-    const env = await resolveEnv();
+
+    if (this.shutdownGeneration !== generation) {
+      throw new Error("OpenCode server manager was shut down");
+    }
+
+    const baseUrl = `http://localhost:${port}`;
     log("info", `Starting managed opencode server on ${baseUrl}`);
-    this.proc = Bun.spawn([CLI_BIN, "serve", "--port", String(port)], {
+    const proc = this.spawnFn([CLI_BIN, "serve", "--port", String(port)], {
       env,
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",
     });
-    for (let i = 0; i < 60; i += 1) {
-      if (await this.healthy(baseUrl)) {
+    this.proc = proc;
+    for (let i = 0; i < this.maxHealthAttempts; i += 1) {
+      if (this.shutdownGeneration !== generation) {
+        try {
+          proc.kill();
+        } catch {
+          /* best effort */
+        }
+        throw new Error("OpenCode server manager was shut down");
+      }
+      if (await this.healthCheckFn(baseUrl)) {
+        if (this.shutdownGeneration !== generation) {
+          try {
+            proc.kill();
+          } catch {
+            /* best effort */
+          }
+          throw new Error("OpenCode server manager was shut down");
+        }
         this.baseUrl = baseUrl;
+        this.runningEnvFingerprint = envFingerprint;
         return baseUrl;
       }
-      await Bun.sleep(500);
+      await this.sleepFn(500);
     }
+    this.shutdown();
     throw new Error(
       `OpenCode server did not become healthy at ${baseUrl} within 30s`,
     );
   }
 
   shutdown(): void {
+    this.shutdownGeneration += 1;
     try {
       this.proc?.kill();
     } catch {
@@ -566,6 +766,7 @@ class OpenCodeServerManager {
     }
     this.proc = null;
     this.baseUrl = null;
+    this.runningEnvFingerprint = null;
   }
 }
 
@@ -573,11 +774,30 @@ class OpenCodeServerManager {
 
 class OpenCodeProvider implements AIAgentProvider {
   readonly name = PROVIDER_NAME;
+  private readonly instanceId: string;
+  private readonly scopedDataHomeDir: string;
+  private createdScopedDataHome = false;
   private sessions = new Map<string, ManagedSession>();
   private hostServices: HostServices | null = null;
   private logger: BoundLogger | null = null;
   private adapter: ProviderAdapter | null = null;
-  private readonly server = new OpenCodeServerManager();
+  private readonly server: OpenCodeServerManager;
+
+  constructor(
+    profileCtx?: ProfileContext,
+    serverManager?: OpenCodeServerManager,
+  ) {
+    this.instanceId = crypto.randomUUID();
+    const profileSegment = sanitizePathSegment(profileCtx?.name ?? "default");
+    const baseDir = profileCtx?.dataDir?.trim()
+      ? join(profileCtx.dataDir.trim(), "opencode-data")
+      : tmpdir();
+    this.scopedDataHomeDir = join(
+      baseDir,
+      `vibe-opencode-data-${profileSegment}-${process.pid}-${this.instanceId}`,
+    );
+    this.server = serverManager ?? new OpenCodeServerManager();
+  }
 
   /** Resolve the OpenCode server base URL, starting a managed server if needed. */
   private async resolveServerBaseUrl(): Promise<string> {
@@ -587,9 +807,17 @@ class OpenCodeProvider implements AIAgentProvider {
     );
   }
 
-  /** Stop the managed OpenCode server (called on plugin shutdown). */
+  /** Stop the managed OpenCode server and clean up scoped data home (called on plugin shutdown). */
   shutdownServer(): void {
     this.server.shutdown();
+    if (this.createdScopedDataHome) {
+      this.createdScopedDataHome = false;
+      try {
+        rmSync(this.scopedDataHomeDir, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
+    }
   }
 
   /**
@@ -617,17 +845,24 @@ class OpenCodeProvider implements AIAgentProvider {
 
   /**
    * OpenCode resolves provider credentials from its own auth store first and
-   * env vars second. We point it at a scoped data dir (off the operator's
-   * `~/.local/share/opencode`) so a stale/personal `opencode auth login` never
-   * shadows a key the user saved in the agent config bag — then inject those
-   * keys as the env vars OpenCode reads for each upstream provider.
+   * env vars second. We point it at an instance-scoped data dir with 0700
+   * permissions (off the operator's `~/.local/share/opencode` and never shared
+   * across concurrent agent profiles) so a stale/personal login or another
+   * profile never shadows a key the user saved in this agent's config bag.
    */
   private opencodeDataHome(): string {
-    const home =
-      process.env["OPENCODE_XDG_DATA_HOME"]?.trim() ||
-      join(tmpdir(), "vibe-opencode-data");
+    const explicit = process.env["OPENCODE_XDG_DATA_HOME"]?.trim();
+    const home = explicit || this.scopedDataHomeDir;
     try {
-      mkdirSync(home, { recursive: true });
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      if (!explicit) {
+        this.createdScopedDataHome = true;
+        try {
+          chmodSync(home, 0o700);
+        } catch {
+          /* best effort on platforms without POSIX chmod */
+        }
+      }
     } catch {
       /* best effort */
     }
@@ -1239,52 +1474,54 @@ function createPrereqsRoutes() {
 const PLUGIN_NAME = "opencode";
 const PLUGIN_VERSION = "1.0.0";
 
-const provider = new OpenCodeProvider();
-
-const lifecycle = createLifecycleHooks({
-  name: PLUGIN_NAME,
-  telemetryEventName: "ai.provider.ready",
-  onInit: (hostServices: HostServices) => {
-    provider.setHostServices(hostServices);
-    new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
-      "ai.provider.ready",
-      { provider: PLUGIN_NAME },
-    );
-  },
-  onShutdown: () => {
-    for (const [id] of (provider as OpenCodeProvider)["sessions"]) {
-      provider.destroySession(id).catch(() => {});
-    }
-    provider.shutdownServer();
-  },
-});
-
 type OpenCodeVibePlugin = VibePlugin & {
   providers?: { ai?: AIAgentProvider };
 };
 
-export const createPlugin = (_ctx: ProfileContext): OpenCodeVibePlugin => ({
-  capabilities: {
-    secrets: "read",
-    subprocess: true,
-    gateway: false,
-    telemetry: true,
-  },
-  name: PLUGIN_NAME,
-  version: PLUGIN_VERSION,
-  description:
-    "OpenCode AI agent provider for VibeControls (SDK + CLI dual-mode)",
-  tags: ["provider", "integration"],
-  apiPrefix: API_PREFIX,
-  prerequisites: [
-    {
-      name: CLI_COMMAND,
-      kind: "npm",
-      requiresSudo: false,
+export const createPlugin = (ctx: ProfileContext): OpenCodeVibePlugin => {
+  const provider = new OpenCodeProvider(ctx);
+
+  const lifecycle = createLifecycleHooks({
+    name: PLUGIN_NAME,
+    telemetryEventName: "ai.provider.ready",
+    onInit: (hostServices: HostServices) => {
+      provider.setHostServices(hostServices);
+      new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
+        "ai.provider.ready",
+        { provider: PLUGIN_NAME },
+      );
     },
-  ],
-  providers: { ai: provider },
-  createRoutes: () => createPrereqsRoutes(),
-  onServerStart: lifecycle.onServerStart,
-  onServerStop: lifecycle.onServerStop,
-});
+    onShutdown: () => {
+      for (const [id] of (provider as OpenCodeProvider)["sessions"]) {
+        provider.destroySession(id).catch(() => {});
+      }
+      provider.shutdownServer();
+    },
+  });
+
+  return {
+    capabilities: {
+      secrets: "read",
+      subprocess: true,
+      gateway: false,
+      telemetry: true,
+    },
+    name: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    description:
+      "OpenCode AI agent provider for VibeControls (SDK + CLI dual-mode)",
+    tags: ["provider", "integration"],
+    apiPrefix: API_PREFIX,
+    prerequisites: [
+      {
+        name: CLI_COMMAND,
+        kind: "npm",
+        requiresSudo: false,
+      },
+    ],
+    providers: { ai: provider },
+    createRoutes: () => createPrereqsRoutes(),
+    onServerStart: lifecycle.onServerStart,
+    onServerStop: lifecycle.onServerStop,
+  };
+};
