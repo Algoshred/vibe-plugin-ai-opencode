@@ -570,6 +570,7 @@ export class OpenCodeServerManager {
   private runningEnvFingerprint: string | null = null;
   private starting: Promise<string> | null = null;
   private startingFingerprint: string | null = null;
+  private shutdownGeneration = 0;
   private readonly spawnFn: typeof Bun.spawn;
   private readonly healthCheckFn: (baseUrl: string) => Promise<boolean>;
   private readonly allocatePortFn: (preferredPort?: number) => Promise<number>;
@@ -585,6 +586,17 @@ export class OpenCodeServerManager {
     this.maxHealthAttempts = options.maxHealthAttempts ?? 60;
   }
 
+  private async stopManagedProcessAndWait(): Promise<void> {
+    const oldProc = this.proc;
+    this.shutdown();
+    if (oldProc && oldProc.exitCode === null && "exited" in oldProc) {
+      await Promise.race([
+        Promise.resolve(oldProc.exited).catch(() => {}),
+        this.sleepFn(2000),
+      ]);
+    }
+  }
+
   async ensure(
     resolveEnv: () => Promise<Record<string, string>>,
     log: (level: "info" | "error" | "debug", msg: string) => void,
@@ -592,10 +604,15 @@ export class OpenCodeServerManager {
     const external = process.env["OPENCODE_URL"]?.trim();
     if (external) return external;
 
+    const generation = this.shutdownGeneration;
+
     // Resolve provider configuration BEFORE deciding whether to reuse or spawn
     // a server so a second agent process never sends requests to another
     // instance's server before checking its own credentials and data home.
     const env = await resolveEnv();
+    if (this.shutdownGeneration !== generation) {
+      throw new Error("OpenCode server manager was shut down");
+    }
     const envFingerprint = computeEnvFingerprint(env);
 
     if (this.baseUrl && this.proc && this.proc.exitCode === null) {
@@ -606,7 +623,7 @@ export class OpenCodeServerManager {
         "info",
         "OpenCode provider configuration changed; restarting managed server",
       );
-      this.shutdown();
+      await this.stopManagedProcessAndWait();
     }
 
     if (this.starting) {
@@ -614,6 +631,9 @@ export class OpenCodeServerManager {
         return this.starting;
       }
       await this.starting.catch(() => {});
+      if (this.shutdownGeneration !== generation) {
+        throw new Error("OpenCode server manager was shut down");
+      }
       if (
         this.baseUrl &&
         this.proc &&
@@ -622,14 +642,17 @@ export class OpenCodeServerManager {
       ) {
         return this.baseUrl;
       }
-      this.shutdown();
+      await this.stopManagedProcessAndWait();
     }
 
+    const startGen = this.shutdownGeneration;
     this.startingFingerprint = envFingerprint;
-    this.starting = this.start(env, envFingerprint, log).finally(() => {
-      this.starting = null;
-      this.startingFingerprint = null;
-    });
+    this.starting = this.start(env, envFingerprint, startGen, log).finally(
+      () => {
+        this.starting = null;
+        this.startingFingerprint = null;
+      },
+    );
     return this.starting;
   }
 
@@ -647,6 +670,7 @@ export class OpenCodeServerManager {
   private async start(
     env: Record<string, string>,
     envFingerprint: string,
+    generation: number,
     log: (level: "info" | "error" | "debug", msg: string) => void,
   ): Promise<string> {
     const explicitPortRaw = process.env["OPENCODE_PORT"]?.trim();
@@ -667,6 +691,9 @@ export class OpenCodeServerManager {
       port = parsedPort;
       const candidateUrl = `http://localhost:${port}`;
       if (await this.healthCheckFn(candidateUrl)) {
+        if (this.shutdownGeneration !== generation) {
+          throw new Error("OpenCode server manager was shut down");
+        }
         if (allowShared) {
           log(
             "info",
@@ -687,6 +714,10 @@ export class OpenCodeServerManager {
       port = await this.allocatePortFn(DEFAULT_PORT);
     }
 
+    if (this.shutdownGeneration !== generation) {
+      throw new Error("OpenCode server manager was shut down");
+    }
+
     const baseUrl = `http://localhost:${port}`;
     log("info", `Starting managed opencode server on ${baseUrl}`);
     const proc = this.spawnFn([CLI_BIN, "serve", "--port", String(port)], {
@@ -697,7 +728,23 @@ export class OpenCodeServerManager {
     });
     this.proc = proc;
     for (let i = 0; i < this.maxHealthAttempts; i += 1) {
+      if (this.shutdownGeneration !== generation) {
+        try {
+          proc.kill();
+        } catch {
+          /* best effort */
+        }
+        throw new Error("OpenCode server manager was shut down");
+      }
       if (await this.healthCheckFn(baseUrl)) {
+        if (this.shutdownGeneration !== generation) {
+          try {
+            proc.kill();
+          } catch {
+            /* best effort */
+          }
+          throw new Error("OpenCode server manager was shut down");
+        }
         this.baseUrl = baseUrl;
         this.runningEnvFingerprint = envFingerprint;
         return baseUrl;
@@ -711,6 +758,7 @@ export class OpenCodeServerManager {
   }
 
   shutdown(): void {
+    this.shutdownGeneration += 1;
     try {
       this.proc?.kill();
     } catch {
