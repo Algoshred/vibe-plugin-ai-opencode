@@ -6,7 +6,7 @@
  * Auto-detects mode based on available resources.
  */
 
-import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { readFileSync, chmodSync, mkdirSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -1472,7 +1472,22 @@ function createPrereqsRoutes() {
 }
 
 const PLUGIN_NAME = "opencode";
-const PLUGIN_VERSION = "1.0.0";
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 
 type OpenCodeVibePlugin = VibePlugin & {
   providers?: { ai?: AIAgentProvider };
