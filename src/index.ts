@@ -28,6 +28,14 @@ import {
 
 type ProviderMode = "sdk" | "cli";
 
+export type PermissionMode = "plan" | "acceptEdits" | "fullAuto";
+
+export const SUPPORTED_PERMISSION_MODES: readonly PermissionMode[] = [
+  "plan",
+  "acceptEdits",
+  "fullAuto",
+];
+
 interface AIModelInfo {
   id: string;
   name: string;
@@ -49,6 +57,7 @@ interface AIProviderCapabilities {
   voiceMode: boolean;
   cancelSupport: boolean;
   modelListing: boolean;
+  supportedPermissionModes?: PermissionMode[];
 }
 
 interface AIFileAttachment {
@@ -71,6 +80,8 @@ interface AISessionConfig {
   temperature?: number;
   systemPrompt?: string;
   workingDirectory?: string;
+  /** Autonomy level enforced by OpenCode server permissions + agent selection. */
+  permissionMode?: PermissionMode;
   providerConfig?: Record<string, unknown>;
 }
 
@@ -171,6 +182,7 @@ interface AIAgentProvider {
   attachFiles?(sessionId: string, files: AIFileAttachment[]): Promise<void>;
   getMode?(): ProviderMode;
   setMode?(mode: ProviderMode): void;
+  getSupportedPermissionModes?(mode?: ProviderMode): PermissionMode[];
   getCliLaunchSpec(): {
     binary: string;
     baseArgs?: string[];
@@ -318,22 +330,152 @@ function fallbackModels(): AIModelInfo[] {
   return OPENCODE_FALLBACK_MODELS.map(toOpenCodeModelInfo);
 }
 
+/**
+ * Validate and normalize a permission mode for OpenCode (BOFF-25846).
+ * Defaults to `"acceptEdits"` when omitted; throws for any unsupported value
+ * so callers can never silently downgrade `"plan"` or pass bogus modes.
+ */
+export function normalizePermissionMode(
+  mode: PermissionMode | undefined,
+): PermissionMode {
+  if (mode === undefined) return "acceptEdits";
+  if ((SUPPORTED_PERMISSION_MODES as readonly string[]).includes(mode)) {
+    return mode;
+  }
+  throw new Error(
+    `OpenCode does not support permissionMode '${String(mode)}'. Supported modes: ${SUPPORTED_PERMISSION_MODES.join(", ")}.`,
+  );
+}
+
+/**
+ * Build OpenCode server environment overrides (`OPENCODE_PERMISSION` and
+ * `OPENCODE_CONFIG_CONTENT`) enforcing the requested autonomy level.
+ *
+ * Covers both OpenCode v1 (`permission` / `agent.plan.permission`) and v2
+ * (`permissions` array) schemas so `plan` strictly denies file edits, writes,
+ * patches, and shell execution.
+ */
+export function buildPermissionEnv(
+  mode: PermissionMode | undefined,
+): Record<string, string> {
+  const effective = normalizePermissionMode(mode);
+
+  if (effective === "plan") {
+    const v1Perm = {
+      edit: "deny",
+      write: "deny",
+      patch: "deny",
+      bash: "deny",
+    };
+    const v2Perms = [
+      { action: "edit", resource: "*", effect: "deny" },
+      { action: "write", resource: "*", effect: "deny" },
+      { action: "patch", resource: "*", effect: "deny" },
+      { action: "bash", resource: "*", effect: "deny" },
+    ];
+    return {
+      OPENCODE_PERMISSION: JSON.stringify(v1Perm),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        permission: v1Perm,
+        permissions: v2Perms,
+        agent: {
+          plan: {
+            permission: v1Perm,
+            permissions: v2Perms,
+          },
+        },
+      }),
+    };
+  }
+
+  if (effective === "fullAuto") {
+    const v1Perm = {
+      "*": "allow",
+      edit: "allow",
+      write: "allow",
+      patch: "allow",
+      bash: "allow",
+    };
+    const v2Perms = [{ action: "*", resource: "*", effect: "allow" }];
+    return {
+      OPENCODE_PERMISSION: JSON.stringify(v1Perm),
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        permission: v1Perm,
+        permissions: v2Perms,
+      }),
+    };
+  }
+
+  // acceptEdits (default): allow file edits, gate shell commands
+  const v1Perm = {
+    edit: "allow",
+    write: "allow",
+    patch: "allow",
+    bash: "ask",
+  };
+  const v2Perms = [
+    { action: "edit", resource: "*", effect: "allow" },
+    { action: "write", resource: "*", effect: "allow" },
+    { action: "patch", resource: "*", effect: "allow" },
+    { action: "bash", resource: "*", effect: "ask" },
+  ];
+  return {
+    OPENCODE_PERMISSION: JSON.stringify(v1Perm),
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      permission: v1Perm,
+      permissions: v2Perms,
+    }),
+  };
+}
+
+/**
+ * Per-message agent & tool restriction fields sent to OpenCode's
+ * `POST /session/{id}/message` endpoint (defense-in-depth alongside server
+ * `OPENCODE_PERMISSION` / `OPENCODE_CONFIG_CONTENT`).
+ */
+export function buildMessagePermissionPayload(
+  mode: PermissionMode | undefined,
+): {
+  agent: "plan" | "build";
+  tools?: Record<string, boolean>;
+} {
+  const effective = normalizePermissionMode(mode);
+  if (effective === "plan") {
+    return {
+      agent: "plan",
+      tools: {
+        write: false,
+        edit: false,
+        patch: false,
+        bash: false,
+      },
+    };
+  }
+  return { agent: "build" };
+}
+
 // ── SDK Adapter (HTTP API) ──────────────────────────────────────────────
 
-class OpenCodeSdkAdapter implements ProviderAdapter {
-  private readonly resolveBaseUrl: () => Promise<string>;
+export class OpenCodeSdkAdapter implements ProviderAdapter {
+  private readonly resolveBaseUrl: (
+    permissionMode?: PermissionMode,
+  ) => Promise<string>;
 
   /**
    * Takes an async resolver so the managed `opencode serve` is started lazily
    * on first use (and an explicit OPENCODE_URL still wins). Each request
-   * resolves the live base URL before calling the server.
+   * resolves the live base URL with the session's permissionMode before calling
+   * the server.
    */
-  constructor(resolveBaseUrl: () => Promise<string>) {
+  constructor(
+    resolveBaseUrl: (permissionMode?: PermissionMode) => Promise<string>,
+  ) {
     this.resolveBaseUrl = resolveBaseUrl;
   }
 
-  async createRemoteSession(_config: AISessionConfig): Promise<string> {
-    const baseUrl = await this.resolveBaseUrl();
+  async createRemoteSession(config: AISessionConfig): Promise<string> {
+    const mode = normalizePermissionMode(config.permissionMode);
+    const baseUrl = await this.resolveBaseUrl(mode);
     // OpenCode server: POST /session creates a session and returns { id, ... }.
     const res = await fetch(`${baseUrl}/session`, {
       method: "POST",
@@ -366,7 +508,7 @@ class OpenCodeSdkAdapter implements ProviderAdapter {
   async sendPrompt(
     prompt: string,
     model: string,
-    _config: AISessionConfig,
+    config: AISessionConfig,
     remoteSessionId?: string,
   ): Promise<{
     content: string;
@@ -380,7 +522,9 @@ class OpenCodeSdkAdapter implements ProviderAdapter {
       throw new Error("Remote session ID is required for SDK mode");
     }
 
-    const baseUrl = await this.resolveBaseUrl();
+    const effectiveMode = normalizePermissionMode(config.permissionMode);
+    const baseUrl = await this.resolveBaseUrl(effectiveMode);
+    const permPayload = buildMessagePermissionPayload(effectiveMode);
     // OpenCode server: POST /session/{id}/message runs the prompt to completion
     // and returns { info: {...usage...}, parts: [{type:"text",text}, ...] }.
     const res = await fetch(`${baseUrl}/session/${sessionId}/message`, {
@@ -389,6 +533,7 @@ class OpenCodeSdkAdapter implements ProviderAdapter {
       body: JSON.stringify({
         parts: [{ type: "text", text: prompt }],
         model: splitOpenCodeModel(model),
+        ...permPayload,
       }),
     });
 
@@ -800,9 +945,11 @@ class OpenCodeProvider implements AIAgentProvider {
   }
 
   /** Resolve the OpenCode server base URL, starting a managed server if needed. */
-  private async resolveServerBaseUrl(): Promise<string> {
+  private async resolveServerBaseUrl(
+    permissionMode?: PermissionMode,
+  ): Promise<string> {
     return this.server.ensure(
-      () => this.resolveCliEnv(),
+      () => this.resolveCliEnv(permissionMode),
       (level, msg) => this.log(level, msg),
     );
   }
@@ -875,7 +1022,9 @@ class OpenCodeProvider implements AIAgentProvider {
    * agent config bag. OpenCode is a multi-provider harness, so we surface all
    * keys we can and let the chosen `provider/model` pick the right one.
    */
-  private async resolveCliEnv(): Promise<Record<string, string>> {
+  private async resolveCliEnv(
+    permissionMode?: PermissionMode,
+  ): Promise<Record<string, string>> {
     // Curate the env rather than spreading the whole agent process env: the
     // long-running daemon carries vars that make `opencode run` route its
     // answer through a TUI buffer (empty piped stdout). A minimal env — the
@@ -884,6 +1033,7 @@ class OpenCodeProvider implements AIAgentProvider {
     const env: Record<string, string> = {
       XDG_DATA_HOME: this.opencodeDataHome(),
       CI: "true",
+      ...buildPermissionEnv(permissionMode),
     };
     for (const passthrough of [
       "HOME",
@@ -932,6 +1082,10 @@ class OpenCodeProvider implements AIAgentProvider {
     return [...SUPPORTED_MODES];
   }
 
+  getSupportedPermissionModes(_mode?: ProviderMode): PermissionMode[] {
+    return [...SUPPORTED_PERMISSION_MODES];
+  }
+
   getDisplayName(): string {
     return DISPLAY_NAME;
   }
@@ -966,6 +1120,7 @@ class OpenCodeProvider implements AIAgentProvider {
       voiceMode: false,
       cancelSupport: true,
       modelListing: true,
+      supportedPermissionModes: this.getSupportedPermissionModes(),
     };
   }
 
@@ -1002,6 +1157,9 @@ class OpenCodeProvider implements AIAgentProvider {
   }
 
   async createSession(config: AISessionConfig): Promise<AISession> {
+    if (config.permissionMode !== undefined) {
+      normalizePermissionMode(config.permissionMode);
+    }
     const id =
       (config.providerConfig?.["sessionId"] as string) || crypto.randomUUID();
     const now = new Date().toISOString();
@@ -1195,7 +1353,18 @@ class OpenCodeProvider implements AIAgentProvider {
   ): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
+    if (config.permissionMode !== undefined) {
+      normalizePermissionMode(config.permissionMode);
+    }
+    const prevMode = session.config.permissionMode;
     Object.assign(session.config, config);
+    if (
+      config.permissionMode !== undefined &&
+      config.permissionMode !== prevMode
+    ) {
+      // Force fresh remote session on the server configured with the new policy.
+      session.remoteSessionId = null;
+    }
     session.updatedAt = new Date().toISOString();
   }
 
@@ -1298,7 +1467,9 @@ class OpenCodeProvider implements AIAgentProvider {
     // responses. (A one-shot `opencode run` against a pipe intermittently drops
     // its answer, so we do not use it.) The provider's mode is retained for the
     // UI but does not change the transport here.
-    this.adapter = new OpenCodeSdkAdapter(() => this.resolveServerBaseUrl());
+    this.adapter = new OpenCodeSdkAdapter((permissionMode) =>
+      this.resolveServerBaseUrl(permissionMode),
+    );
     return this.adapter;
   }
 
